@@ -67,6 +67,40 @@ verify_node_checksum() {
     info "Node.js archive checksum verified."
 }
 
+verify_laravel_cli_checksum() {
+    local archive_file="$1"
+    local checksum_file="$2"
+    local archive_name="$3"
+    local expected_sum actual_sum
+
+    [ -f "$archive_file" ] || {
+        printf 'Archive file is missing.\n' >&2
+        return 1
+    }
+
+    [ -f "$checksum_file" ] || {
+        printf 'Checksum file is missing.\n' >&2
+        return 1
+    }
+
+    expected_sum="$(awk 'NF {print $1; exit}' "$checksum_file")"
+
+    [[ "$expected_sum" =~ ^[[:xdigit:]]{64}$ ]] || {
+        printf 'Checksum file is empty or invalid.\n' >&2
+        return 1
+    }
+
+    expected_sum="${expected_sum,,}"
+    actual_sum="$(sha256sum "$archive_file" | awk '{print $1}')" || return 1
+
+    [ "$expected_sum" = "$actual_sum" ] || {
+        printf 'SHA-256 checksum mismatch for %s.\n' "$archive_name" >&2
+        return 1
+    }
+
+    return 0
+}
+
 resolve_latest_node_lts() {
     if [ -n "${NODE_GLIBC_VERSION:-}" ]; then
         printf 'v%s' "${NODE_GLIBC_VERSION#v}"
@@ -361,22 +395,13 @@ install_or_update_laravel_cli() {
         fi
     fi
 
-    if curl -fsSL "${download_url}.sha256" -o "${archive_file}.sha256" 2>/dev/null; then
-        local expected_sum actual_sum
+    curl -fsSL "${download_url}.sha256" -o "${archive_file}.sha256" ||
+        fail "Could not download Laravel CLI checksum for v${version}."
 
-        expected_sum="$(awk 'NF {print $1; exit}' "${archive_file}.sha256")"
-        actual_sum="$(sha256sum "$archive_file" | awk '{print $1}')"
+    verify_laravel_cli_checksum "$archive_file" "${archive_file}.sha256" "$archive_name" ||
+        fail "Laravel CLI checksum verification failed."
 
-        [ -n "$expected_sum" ] ||
-            fail "Downloaded checksum file is empty or invalid."
-
-        [ "$expected_sum" = "$actual_sum" ] ||
-            fail "SHA-256 checksum mismatch for $archive_name."
-
-        printf '    SHA-256 verified (%s)\n' "$actual_sum"
-    else
-        printf '    Warning: no SHA-256 checksum available for v%s.\n' "$version" >&2
-    fi
+    printf '    SHA-256 verified.\n'
 
     local tar_entry
     tar_entry="$(tar -tJf "$archive_file" | grep -E '(^|/)laravel$' | head -n 1 || true)"
