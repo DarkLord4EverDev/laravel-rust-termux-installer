@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/laravel-cli.sh
 source "$SCRIPT_DIR/../lib/laravel-cli.sh"
 
 tmp_dir="$(mktemp -d)"
