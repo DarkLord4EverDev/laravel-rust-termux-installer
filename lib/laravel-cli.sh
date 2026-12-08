@@ -226,7 +226,7 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "\${1:-}" = "new" ]; then
                     sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs
                 fi
                 if [ -f "node_modules/vite-plus/bin/vp" ]; then
-                    sed -i '1s|.*|#!\${PREFIX}/bin/node-glibc|' node_modules/vite-plus/bin/vp
+                    sed -i "1s|.*|#!\${PREFIX}/bin/node-glibc|" node_modules/vite-plus/bin/vp
                     chmod +x node_modules/vite-plus/bin/vp
                 fi
             )
