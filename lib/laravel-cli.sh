@@ -1,0 +1,357 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+FALLBACK_CLI_VERSION="0.5.2"
+FALLBACK_NODE_VERSION="v22.14.0"
+CLI_REPO="laravel/cli-releases"
+TARGET_TRIPLE="aarch64-unknown-linux-gnu"
+
+LARAVEL_HOME="$HOME/.laravel"
+BIN_DIR="$LARAVEL_HOME/bin"
+NODE_GLIBC_DIR="$LARAVEL_HOME/node-glibc"
+
+fail() {
+    printf '\n✘ Error: %s\n' "$*" >&2
+    exit 1
+}
+
+info() {
+    printf '==> %s\n' "$*"
+}
+
+verify_termux_env() {
+    [ -n "${PREFIX:-}" ] || fail "Termux was not detected. Run this inside Termux on Android."
+    case "$PREFIX" in
+        /data/data/com.termux/files/usr|/data/user/0/com.termux/files/usr) ;;
+        *) fail "Unexpected Termux prefix: $PREFIX" ;;
+    esac
+
+    command -v pkg >/dev/null 2>&1 || fail "Termux 'pkg' command is unavailable."
+
+    local arch
+    arch="$(uname -m)"
+    case "$arch" in
+        aarch64|arm64) ;;
+        *) fail "Unsupported architecture '$arch'. Only aarch64 (ARM64) is supported." ;;
+    esac
+}
+
+verify_glibc_runtime() {
+    local glibc_lib="$PREFIX/glibc/lib"
+    [ -f "$glibc_lib/ld-linux-aarch64.so.1" ] || fail "Dynamic linker $glibc_lib/ld-linux-aarch64.so.1 not found."
+    [ -f "$glibc_lib/libc.so.6" ] || fail "Runtime library $glibc_lib/libc.so.6 not found."
+}
+
+resolve_latest_node_lts() {
+    if [ -n "${NODE_GLIBC_VERSION:-}" ]; then
+        printf 'v%s' "${NODE_GLIBC_VERSION#v}"
+        return 0
+    fi
+
+    local node_host="https://nodejs.org"
+    local index_path="dist/index.json"
+    local latest_lts
+    latest_lts="$(curl -fsSL "${node_host}/${index_path}" 2>/dev/null \
+        | grep -oE '"version":"v[0-9]+\.[0-9]+\.[0-9]+"[^}]*"lts":"[^"]+"' \
+        | head -n 1 \
+        | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)"
+
+    if [ -n "$latest_lts" ]; then
+        printf '%s' "$latest_lts"
+    else
+        printf '    Warning: Could not query Node.js LTS index; falling back to %s\n' "$FALLBACK_NODE_VERSION" >&2
+        printf '%s' "$FALLBACK_NODE_VERSION"
+    fi
+}
+
+install_or_update_node_glibc() {
+    local force="${1:-0}"
+    local node_ver
+    node_ver="$(resolve_latest_node_lts)"
+    local glibc_lib="$PREFIX/glibc/lib"
+    local wrapper_path="$PREFIX/bin/node-glibc"
+
+    verify_glibc_runtime
+
+    if [ "$force" != "1" ] && [ -x "$wrapper_path" ]; then
+        local current_node
+        current_node="$("$wrapper_path" -v 2>/dev/null || true)"
+        if [ "$current_node" = "$node_ver" ]; then
+            info "node-glibc (${node_ver}) is already installed and up to date."
+            return 0
+        fi
+    fi
+
+    info "Downloading Linux ARM64 Node.js (${node_ver}) for Vite+..."
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_dir"' RETURN
+
+    local node_host="https://nodejs.org"
+    local node_archive="node-${node_ver}-linux-arm64.tar.xz"
+    local node_url="${node_host}/dist/${node_ver}/${node_archive}"
+
+    if ! curl -fsSL "$node_url" -o "$tmp_dir/$node_archive"; then
+        if [ "$node_ver" != "$FALLBACK_NODE_VERSION" ]; then
+            printf '    Download failed for %s; retrying fallback %s...\n' "$node_ver" "$FALLBACK_NODE_VERSION" >&2
+            node_ver="$FALLBACK_NODE_VERSION"
+            node_archive="node-${node_ver}-linux-arm64.tar.xz"
+            node_url="${node_host}/dist/${node_ver}/${node_archive}"
+            curl -fsSL "$node_url" -o "$tmp_dir/$node_archive" || fail "Failed to download $node_archive."
+        else
+            fail "Failed to download $node_archive."
+        fi
+    fi
+
+    mkdir -p "$tmp_dir/extracted"
+    tar -xJf "$tmp_dir/$node_archive" --strip-components=1 -C "$tmp_dir/extracted"
+
+    patchelf --set-interpreter "$glibc_lib/ld-linux-aarch64.so.1" \
+             --set-rpath "$glibc_lib" \
+             "$tmp_dir/extracted/bin/node"
+
+    if ! env -u LD_PRELOAD "$tmp_dir/extracted/bin/node" -v >/dev/null 2>&1; then
+        fail "Patched Linux Node.js binary failed validation check."
+    fi
+
+    rm -rf "$NODE_GLIBC_DIR"
+    mkdir -p "$LARAVEL_HOME" "$PREFIX/bin"
+    mv "$tmp_dir/extracted" "$NODE_GLIBC_DIR"
+
+    cat << EOF > "$wrapper_path"
+#!${PREFIX}/bin/sh
+unset LD_PRELOAD
+exec "${NODE_GLIBC_DIR}/bin/node" "\$@"
+EOF
+    chmod +x "$wrapper_path"
+
+    printf '✔ Installed node-glibc (%s)\n' "$("$wrapper_path" -v)"
+}
+
+resolve_latest_cli_version() {
+    if [ -n "${LARAVEL_CLI_VERSION:-}" ]; then
+        printf '%s' "${LARAVEL_CLI_VERSION#v}"
+        return 0
+    fi
+
+    local api_host="https://github.com"
+    local api_path="repos/${CLI_REPO}/releases/latest"
+    local tag
+    tag="$(curl -fsSL -H "Accept: application/vnd.github+json" "${api_host}/${api_path}" 2>/dev/null \
+        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | head -n 1 \
+        | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+
+    if [ -n "$tag" ]; then
+        printf '%s' "${tag#v}"
+    else
+        printf '    Warning: Could not query GitHub latest release; falling back to v%s\n' "$FALLBACK_CLI_VERSION" >&2
+        printf '%s' "$FALLBACK_CLI_VERSION"
+    fi
+}
+
+write_laravel_wrapper() {
+    local wrapper_path="$PREFIX/bin/laravel"
+    mkdir -p "$BIN_DIR" "$PREFIX/bin"
+
+    cat << EOF > "$BIN_DIR/laravel"
+#!${PREFIX}/bin/sh
+unset LD_PRELOAD
+export LARAVEL_CLI_DISABLE_UPDATE=1
+
+"\$HOME/.laravel/bin/laravel.bin" "\$@"
+EXIT_CODE=\$?
+
+if [ "\$EXIT_CODE" -eq 0 ] && [ "${1:-}" = "new" ]; then
+    shift
+    APP_DIR=""
+    for arg in "\$@"; do
+        case "\$arg" in
+            -*) ;;
+            *) APP_DIR="\$arg"; break ;;
+        esac
+    done
+
+    if [ -n "\$APP_DIR" ] && [ -d "\$APP_DIR" ] && [ -f "\$APP_DIR/Cargo.toml" ] && [ -f "\$APP_DIR/.env" ]; then
+        if [ "${LARAVEL_TERMUX_KEEP_POSTGRES:-0}" != "1" ] && grep -qE 'database-(postgres|sqlite)' "\$APP_DIR/Cargo.toml"; then
+            printf '==> Configuring SQLite for Termux in %s...\n' "\$APP_DIR"
+            sed -i 's/database-postgres/database-sqlite/g' "\$APP_DIR/Cargo.toml"
+            sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=sqlite/' "\$APP_DIR/.env"
+            sed -i 's|^DATABASE_URL=.*|DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc|' "\$APP_DIR/.env"
+            mkdir -p "\$APP_DIR/storage/app"
+        fi
+
+        if [ -d "\$APP_DIR/node_modules/.bin" ]; then
+            APP_NODE_MODULES="\$(realpath "\$APP_DIR/node_modules" 2>/dev/null || true)"
+            for link in "\$APP_DIR"/node_modules/.bin/*; do
+                [ -e "\$link" ] || continue
+                target="\$(realpath "\$link" 2>/dev/null || true)"
+                if [ -n "\$target" ] && [ -f "\$target" ] && [ -n "\$APP_NODE_MODULES" ]; then
+                    case "\$target" in
+                        "\$APP_NODE_MODULES"/*)
+                            if head -c 2 "\$target" 2>/dev/null | grep -q '#!'; then
+                                termux-fix-shebang "\$target" 2>/dev/null || true
+                            fi
+                            ;;
+                    esac
+                fi
+            done
+        fi
+
+        if [ -d "\$APP_DIR/node_modules/vite-plus" ] && [ -x "${PREFIX}/bin/node-glibc" ]; then
+            printf '==> Configuring Vite+ Linux ARM64 native bindings in %s...\n' "\$APP_DIR"
+            (
+                cd "\$APP_DIR" || exit 0
+                BINDING_PKGS=""
+                for pkg in vite-plus lightningcss @tailwindcss/oxide; do
+                    if [ -f "node_modules/${pkg}/package.json" ]; then
+                        VER="\$(node -p "require('./node_modules/${pkg}/package.json').version" 2>/dev/null || true)"
+                        if [ -n "\$VER" ]; then
+                            case "\$pkg" in
+                                vite-plus) BINDING_PKGS="\$BINDING_PKGS @voidzero-dev/vite-plus-linux-arm64-gnu@${VER}" ;;
+                                lightningcss) BINDING_PKGS="\$BINDING_PKGS lightningcss-linux-arm64-gnu@${VER}" ;;
+                                @tailwindcss/oxide) BINDING_PKGS="\$BINDING_PKGS @tailwindcss/oxide-linux-arm64-gnu@${VER}" ;;
+                            esac
+                        fi
+                    fi
+                done
+
+                if [ -n "\$BINDING_PKGS" ]; then
+                    # shellcheck disable=SC2086
+                    npm install --no-save --force \$BINDING_PKGS >/dev/null 2>&1 || true
+                    find node_modules -name "*.linux-arm64-gnu.node" -exec patchelf --set-rpath "${PREFIX}/glibc/lib" {} + 2>/dev/null || true
+                fi
+
+                if [ -f "node_modules/vite-plus/binding/index.cjs" ]; then
+                    sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs
+                fi
+                if [ -f "node_modules/vite-plus/bin/vp" ]; then
+                    sed -i '1s|.*|#!${PREFIX}/bin/node-glibc|' node_modules/vite-plus/bin/vp
+                    chmod +x node_modules/vite-plus/bin/vp
+                fi
+            )
+        fi
+    fi
+fi
+
+exit "\$EXIT_CODE"
+EOF
+
+    chmod +x "$BIN_DIR/laravel"
+    ln -sf "$BIN_DIR/laravel" "$wrapper_path"
+}
+
+install_or_update_laravel_cli() {
+    local force="${1:-0}"
+    local version
+    local glibc_lib="$PREFIX/glibc/lib"
+    local wrapper_path="$PREFIX/bin/laravel"
+    local tmp_dir=""
+
+    verify_glibc_runtime
+
+    for cmd in curl tar grep awk sha256sum patchelf; do
+        command -v "$cmd" >/dev/null 2>&1 ||
+            fail "Required command not found: $cmd"
+    done
+
+    version="$(resolve_latest_cli_version)"
+
+    if [ "$force" != "1" ] && [ -x "$BIN_DIR/laravel" ]; then
+        local current_ver
+        current_ver="$("$BIN_DIR/laravel" --version 2>/dev/null | awk '{print $NF}' || true)"
+
+        if [ "$current_ver" = "$version" ]; then
+            write_laravel_wrapper
+            info "Laravel CLI v${version} is already installed and up to date."
+            return 0
+        fi
+    fi
+
+    info "Downloading official Laravel CLI v${version} (${TARGET_TRIPLE})..."
+
+    tmp_dir="$(mktemp -d)" || fail "Unable to create temporary directory."
+    trap 'if [ -n "${tmp_dir:-}" ]; then rm -rf "$tmp_dir"; fi' RETURN
+
+    local archive_name="laravel-cli-${TARGET_TRIPLE}.tar.xz"
+    local download_url="https://github.com/${CLI_REPO}/releases/download/v${version}/${archive_name}"
+    local archive_file="$tmp_dir/$archive_name"
+
+    if ! curl -fsSL "$download_url" -o "$archive_file"; then
+        rm -f "$archive_file"
+
+        if [ "$version" != "$FALLBACK_CLI_VERSION" ]; then
+            printf '    Download failed for v%s; retrying fallback v%s...\n' "$version" "$FALLBACK_CLI_VERSION" >&2
+            version="$FALLBACK_CLI_VERSION"
+            download_url="https://github.com/${CLI_REPO}/releases/download/v${version}/${archive_name}"
+
+            curl -fsSL "$download_url" -o "$archive_file" ||
+                fail "Failed to download Laravel CLI v${version}."
+        else
+            fail "Failed to download Laravel CLI v${version}."
+        fi
+    fi
+
+    if curl -fsSL "${download_url}.sha256" -o "${archive_file}.sha256" 2>/dev/null; then
+        local expected_sum actual_sum
+
+        expected_sum="$(awk 'NF {print $1; exit}' "${archive_file}.sha256")"
+        actual_sum="$(sha256sum "$archive_file" | awk '{print $1}')"
+
+        [ -n "$expected_sum" ] ||
+            fail "Downloaded checksum file is empty or invalid."
+
+        [ "$expected_sum" = "$actual_sum" ] ||
+            fail "SHA-256 checksum mismatch for $archive_name."
+
+        printf '    SHA-256 verified (%s)\n' "$actual_sum"
+    else
+        printf '    Warning: no SHA-256 checksum available for v%s.\n' "$version" >&2
+    fi
+
+    local tar_entry
+    tar_entry="$(tar -tJf "$archive_file" | grep -E '(^|/)laravel$' | head -n 1 || true)"
+    [ -n "$tar_entry" ] ||
+        fail "Archive $archive_name does not contain a 'laravel' binary."
+
+    tar -xJf "$archive_file" -C "$tmp_dir" ||
+        fail "Failed to extract $archive_name."
+
+    local extracted_bin="$tmp_dir/$tar_entry"
+    [ -f "$extracted_bin" ] ||
+        fail "Expected binary was not extracted from $archive_name."
+
+    local staged_bin="$tmp_dir/laravel.staged"
+    cp "$extracted_bin" "$staged_bin" ||
+        fail "Failed to stage Laravel CLI binary."
+
+    chmod +x "$staged_bin" ||
+        fail "Unable to make Laravel CLI executable."
+
+    info "Patching ELF interpreter and RPATH with patchelf..."
+
+    patchelf \
+        --set-interpreter "$glibc_lib/ld-linux-aarch64.so.1" \
+        --set-rpath "$glibc_lib" \
+        "$staged_bin" ||
+        fail "Failed to patch Laravel CLI ELF metadata."
+
+    if ! env -u LD_PRELOAD "$staged_bin" --version >/dev/null 2>&1; then
+        fail "Patched binary failed validation; preserving previous installation."
+    fi
+
+    mkdir -p "$BIN_DIR" ||
+        fail "Unable to create Laravel CLI installation directory."
+
+    if [ -f "$BIN_DIR/laravel.bin" ]; then
+        cp -p "$BIN_DIR/laravel.bin" "$BIN_DIR/laravel.bin.bak" ||
+            fail "Unable to back up existing Laravel CLI binary."
+    fi
+
+    mv -f "$staged_bin" "$BIN_DIR/laravel.bin" ||
+        fail "Unable to install validated Laravel CLI binary."
+
+    write_laravel_wrapper
+
+    printf '✔ Installed %s\n' "$("$wrapper_path" --version)"
+}
