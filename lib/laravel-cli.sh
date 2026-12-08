@@ -162,7 +162,7 @@ export LARAVEL_CLI_DISABLE_UPDATE=1
 "\$HOME/.laravel/bin/laravel.bin" "\$@"
 EXIT_CODE=\$?
 
-if [ "\$EXIT_CODE" -eq 0 ] && [ "${1:-}" = "new" ]; then
+if [ "\$EXIT_CODE" -eq 0 ] && [ "\${1:-}" = "new" ]; then
     shift
     APP_DIR=""
     for arg in "\$@"; do
@@ -173,7 +173,7 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "${1:-}" = "new" ]; then
     done
 
     if [ -n "\$APP_DIR" ] && [ -d "\$APP_DIR" ] && [ -f "\$APP_DIR/Cargo.toml" ] && [ -f "\$APP_DIR/.env" ]; then
-        if [ "${LARAVEL_TERMUX_KEEP_POSTGRES:-0}" != "1" ] && grep -qE 'database-(postgres|sqlite)' "\$APP_DIR/Cargo.toml"; then
+        if [ "\${LARAVEL_TERMUX_KEEP_POSTGRES:-0}" != "1" ] && grep -qE 'database-(postgres|sqlite)' "\$APP_DIR/Cargo.toml"; then
             printf '==> Configuring SQLite for Termux in %s...\n' "\$APP_DIR"
             sed -i 's/database-postgres/database-sqlite/g' "\$APP_DIR/Cargo.toml"
             sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=sqlite/' "\$APP_DIR/.env"
@@ -198,19 +198,19 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "${1:-}" = "new" ]; then
             done
         fi
 
-        if [ -d "\$APP_DIR/node_modules/vite-plus" ] && [ -x "${PREFIX}/bin/node-glibc" ]; then
+        if [ -d "\$APP_DIR/node_modules/vite-plus" ] && [ -x "\${PREFIX}/bin/node-glibc" ]; then
             printf '==> Configuring Vite+ Linux ARM64 native bindings in %s...\n' "\$APP_DIR"
             (
                 cd "\$APP_DIR" || exit 0
                 BINDING_PKGS=""
                 for pkg in vite-plus lightningcss @tailwindcss/oxide; do
-                    if [ -f "node_modules/${pkg}/package.json" ]; then
-                        VER="\$(node -p "require('./node_modules/${pkg}/package.json').version" 2>/dev/null || true)"
+                    if [ -f "node_modules/\${pkg}/package.json" ]; then
+                        VER="\$(node -p "require('./node_modules/\${pkg}/package.json').version" 2>/dev/null || true)"
                         if [ -n "\$VER" ]; then
                             case "\$pkg" in
-                                vite-plus) BINDING_PKGS="\$BINDING_PKGS @voidzero-dev/vite-plus-linux-arm64-gnu@${VER}" ;;
-                                lightningcss) BINDING_PKGS="\$BINDING_PKGS lightningcss-linux-arm64-gnu@${VER}" ;;
-                                @tailwindcss/oxide) BINDING_PKGS="\$BINDING_PKGS @tailwindcss/oxide-linux-arm64-gnu@${VER}" ;;
+                                vite-plus) BINDING_PKGS="\$BINDING_PKGS @voidzero-dev/vite-plus-linux-arm64-gnu@\${VER}" ;;
+                                lightningcss) BINDING_PKGS="\$BINDING_PKGS lightningcss-linux-arm64-gnu@\${VER}" ;;
+                                @tailwindcss/oxide) BINDING_PKGS="\$BINDING_PKGS @tailwindcss/oxide-linux-arm64-gnu@\${VER}" ;;
                             esac
                         fi
                     fi
@@ -219,14 +219,14 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "${1:-}" = "new" ]; then
                 if [ -n "\$BINDING_PKGS" ]; then
                     # shellcheck disable=SC2086
                     npm install --no-save --force \$BINDING_PKGS >/dev/null 2>&1 || true
-                    find node_modules -name "*.linux-arm64-gnu.node" -exec patchelf --set-rpath "${PREFIX}/glibc/lib" {} + 2>/dev/null || true
+                    find node_modules -name "*.linux-arm64-gnu.node" -exec patchelf --set-rpath "\${PREFIX}/glibc/lib" {} + 2>/dev/null || true
                 fi
 
                 if [ -f "node_modules/vite-plus/binding/index.cjs" ]; then
                     sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs
                 fi
                 if [ -f "node_modules/vite-plus/bin/vp" ]; then
-                    sed -i '1s|.*|#!${PREFIX}/bin/node-glibc|' node_modules/vite-plus/bin/vp
+                    sed -i '1s|.*|#!\${PREFIX}/bin/node-glibc|' node_modules/vite-plus/bin/vp
                     chmod +x node_modules/vite-plus/bin/vp
                 fi
             )
