@@ -35,7 +35,7 @@ jobs:
       - name: Run ShellCheck
         run: |
           shellcheck install.sh upgrade.sh compile.sh lib/laravel-cli.sh
-          shellcheck tests/checksum-tests.sh
+          shellcheck -x tests/checksum-tests.sh
 
       - name: Run checksum tests
         run: bash tests/checksum-tests.sh
