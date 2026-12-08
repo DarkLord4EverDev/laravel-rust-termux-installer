@@ -257,9 +257,9 @@ install_or_update_laravel_cli() {
 
     version="$(resolve_latest_cli_version)"
 
-    if [ "$force" != "1" ] && [ -x "$BIN_DIR/laravel" ]; then
+    if [ "$force" != "1" ] && [ -x "$BIN_DIR/laravel.bin" ]; then
         local current_ver
-        current_ver="$("$BIN_DIR/laravel" --version 2>/dev/null | awk '{print $NF}' || true)"
+        current_ver="$("$BIN_DIR/laravel.bin" --version 2>/dev/null | awk '{print $NF}' || true)"
 
         if [ "$current_ver" = "$version" ]; then
             write_laravel_wrapper
