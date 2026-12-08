@@ -134,15 +134,17 @@ resolve_latest_cli_version() {
         return 0
     fi
 
-    local api_host="https://github.com"
-    local api_path="repos/${CLI_REPO}/releases/latest"
+    local release_url
     local tag
-    tag="$(curl -fsSL -H "Accept: application/vnd.github+json" "${api_host}/${api_path}" 2>/dev/null \
-        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
-        | head -n 1 \
-        | sed -E 's/.*"([^"]+)"$/\1/' || true)"
 
-    if [ -n "$tag" ]; then
+    release_url="$(curl -fsSL -o /dev/null \
+        -w '%{url_effective}' \
+        "https://github.com/${CLI_REPO}/releases/latest" 2>/dev/null || true)"
+
+    tag="${release_url##*/releases/tag/}"
+    tag="${tag%%[/?]*}"
+
+    if [ -n "$tag" ] && [ "$tag" != "$release_url" ]; then
         printf '%s' "${tag#v}"
     else
         printf '    Warning: Could not query GitHub latest release; falling back to v%s\n' "$FALLBACK_CLI_VERSION" >&2
