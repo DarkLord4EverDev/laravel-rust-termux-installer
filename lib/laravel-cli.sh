@@ -42,6 +42,31 @@ verify_glibc_runtime() {
     [ -f "$glibc_lib/libc.so.6" ] || fail "Runtime library $glibc_lib/libc.so.6 not found."
 }
 
+verify_node_checksum() {
+    local node_ver="$1"
+    local node_archive="$2"
+    local tmp_dir="$3"
+    local manifest="$tmp_dir/SHASUMS256.txt"
+    local expected actual
+
+    info "Verifying Node.js archive checksum..."
+
+    curl -fsSL \
+        "https://nodejs.org/dist/${node_ver}/SHASUMS256.txt" \
+        -o "$manifest" ||
+        fail "Could not download Node.js checksum manifest for ${node_ver}."
+
+    expected="$(awk -v file="$node_archive" '$2 == file { print $1; exit }' "$manifest")"
+    [ -n "$expected" ] ||
+        fail "Checksum entry for ${node_archive} was not found."
+
+    actual="$(sha256sum "$tmp_dir/$node_archive" | awk '{print $1}')"
+    [ "$expected" = "$actual" ] ||
+        fail "Node.js archive checksum verification failed."
+
+    info "Node.js archive checksum verified."
+}
+
 resolve_latest_node_lts() {
     if [ -n "${NODE_GLIBC_VERSION:-}" ]; then
         printf 'v%s' "${NODE_GLIBC_VERSION#v}"
@@ -83,8 +108,9 @@ install_or_update_node_glibc() {
     fi
 
     info "Downloading Linux ARM64 Node.js (${node_ver}) for Vite+..."
+    mkdir -p "$LARAVEL_HOME" "$PREFIX/bin"
     local tmp_dir
-    tmp_dir="$(mktemp -d)"
+    tmp_dir="$(mktemp -d "$LARAVEL_HOME/.node-glibc.XXXXXX")"
     trap 'rm -rf "$tmp_dir"' RETURN
 
     local node_host="https://nodejs.org"
@@ -103,6 +129,8 @@ install_or_update_node_glibc() {
         fi
     fi
 
+    verify_node_checksum "$node_ver" "$node_archive" "$tmp_dir"
+
     mkdir -p "$tmp_dir/extracted"
     tar -xJf "$tmp_dir/$node_archive" --strip-components=1 -C "$tmp_dir/extracted"
 
@@ -114,16 +142,55 @@ install_or_update_node_glibc() {
         fail "Patched Linux Node.js binary failed validation check."
     fi
 
-    rm -rf "$NODE_GLIBC_DIR"
-    mkdir -p "$LARAVEL_HOME" "$PREFIX/bin"
-    mv "$tmp_dir/extracted" "$NODE_GLIBC_DIR"
+    local backup_dir=""
+    local wrapper_tmp="$tmp_dir/node-glibc-wrapper"
+    local had_previous=0
 
-    cat << EOF > "$wrapper_path"
+    cat << EOF > "$wrapper_tmp"
 #!${PREFIX}/bin/sh
 unset LD_PRELOAD
 exec "${NODE_GLIBC_DIR}/bin/node" "\$@"
 EOF
-    chmod +x "$wrapper_path"
+    chmod +x "$wrapper_tmp"
+
+    if [ -e "$NODE_GLIBC_DIR" ]; then
+        backup_dir="$(mktemp -d "$LARAVEL_HOME/node-glibc.backup.XXXXXX")"
+        rmdir "$backup_dir" ||
+            fail "Could not prepare a backup location."
+        mv "$NODE_GLIBC_DIR" "$backup_dir" ||
+            fail "Could not back up the existing Node.js runtime."
+        had_previous=1
+    fi
+
+    if ! mv "$tmp_dir/extracted" "$NODE_GLIBC_DIR"; then
+        if [ "$had_previous" -eq 1 ]; then
+            mv "$backup_dir" "$NODE_GLIBC_DIR" ||
+                fail "Runtime installation failed and backup restoration also failed. Backup: $backup_dir"
+        fi
+        fail "Could not install the new Node.js runtime."
+    fi
+
+    if ! mv "$wrapper_tmp" "$wrapper_path"; then
+        rm -rf "$NODE_GLIBC_DIR"
+        if [ "$had_previous" -eq 1 ]; then
+            mv "$backup_dir" "$NODE_GLIBC_DIR" ||
+                fail "Wrapper installation failed and runtime restoration also failed. Backup: $backup_dir"
+        fi
+        fail "Could not install the Node.js wrapper."
+    fi
+
+    if ! "$wrapper_path" -v >/dev/null 2>&1; then
+        rm -rf "$NODE_GLIBC_DIR"
+        if [ "$had_previous" -eq 1 ]; then
+            mv "$backup_dir" "$NODE_GLIBC_DIR" ||
+                fail "Wrapper validation failed and runtime restoration also failed. Backup: $backup_dir"
+        fi
+        fail "Installed Node.js wrapper failed validation."
+    fi
+
+    if [ "$had_previous" -eq 1 ]; then
+        rm -rf "$backup_dir"
+    fi
 
     printf '✔ Installed node-glibc (%s)\n' "$("$wrapper_path" -v)"
 }
