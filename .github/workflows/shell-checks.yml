@@ -1,0 +1,26 @@
+name: Shell checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Bash syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate Bash syntax
+        shell: bash
+        run: |
+          bash -n install.sh
+          bash -n upgrade.sh
+          bash -n compile.sh
+          bash -n lib/laravel-cli.sh
