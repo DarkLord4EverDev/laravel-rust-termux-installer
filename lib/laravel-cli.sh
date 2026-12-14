@@ -304,7 +304,17 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "\${1:-}" = "new" ]; then
         if [ -d "\$APP_DIR/node_modules/vite-plus" ] && [ -x "\${PREFIX}/bin/node-glibc" ]; then
             printf '==> Configuring Vite+ Linux ARM64 native bindings in %s...\n' "\$APP_DIR"
             (
-                cd "\$APP_DIR" || exit 0
+                cd "\$APP_DIR" || exit 1
+
+                if ! command -v npm >/dev/null 2>&1; then
+                    printf 'Warning: npm is unavailable; Vite+ native bindings were not configured.\n' >&2
+                    exit 0
+                fi
+                if ! command -v patchelf >/dev/null 2>&1; then
+                    printf 'Warning: patchelf is unavailable; Vite+ native bindings were not patched.\n' >&2
+                    exit 0
+                fi
+
                 BINDING_PKGS=""
                 for pkg in vite-plus lightningcss @tailwindcss/oxide; do
                     if [ -f "node_modules/\${pkg}/package.json" ]; then
@@ -315,22 +325,45 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "\${1:-}" = "new" ]; then
                                 lightningcss) BINDING_PKGS="\$BINDING_PKGS lightningcss-linux-arm64-gnu@\${VER}" ;;
                                 @tailwindcss/oxide) BINDING_PKGS="\$BINDING_PKGS @tailwindcss/oxide-linux-arm64-gnu@\${VER}" ;;
                             esac
+                        else
+                            printf 'Warning: Could not determine installed version for %s.\n' "\$pkg" >&2
                         fi
                     fi
                 done
 
                 if [ -n "\$BINDING_PKGS" ]; then
                     # shellcheck disable=SC2086
-                    npm install --no-save --force \$BINDING_PKGS >/dev/null 2>&1 || true
-                    find node_modules -name "*.linux-arm64-gnu.node" -exec patchelf --set-rpath "\${PREFIX}/glibc/lib" {} + 2>/dev/null || true
+                    if npm install --no-save --force \$BINDING_PKGS; then
+                        if ! find node_modules -name "*.linux-arm64-gnu.node" -exec patchelf --set-rpath "\${PREFIX}/glibc/lib" {} +; then
+                            printf 'Warning: One or more Vite+ native bindings could not be patched.\n' >&2
+                        fi
+                    else
+                        printf 'Warning: Vite+ native binding installation failed; frontend commands may not work.\n' >&2
+                    fi
+                else
+                    printf 'Warning: No versioned Vite+ native binding packages were found.\n' >&2
                 fi
 
-                if [ -f "node_modules/vite-plus/binding/index.cjs" ]; then
-                    sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs
+                if [ -f "node_modules/vite-plus/binding/index.cjs" ] &&
+                   grep -q 'android-arm64' node_modules/vite-plus/binding/index.cjs; then
+                    if ! sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs; then
+                        printf 'Warning: Could not update the Vite+ platform binding selector.\n' >&2
+                    fi
                 fi
+
                 if [ -f "node_modules/vite-plus/bin/vp" ]; then
-                    sed -i "1s|.*|#!\${PREFIX}/bin/node-glibc|" node_modules/vite-plus/bin/vp
-                    chmod +x node_modules/vite-plus/bin/vp
+                    if sed -i "1s|.*|#!\${PREFIX}/bin/node-glibc|" node_modules/vite-plus/bin/vp &&
+                       chmod +x node_modules/vite-plus/bin/vp; then
+                        if node_modules/vite-plus/bin/vp --version; then
+                            printf '✔ Vite+ launcher validation passed.\n'
+                        else
+                            printf 'Warning: Vite+ launcher validation failed; inspect the native binding setup.\n' >&2
+                        fi
+                    else
+                        printf 'Warning: Could not configure the Vite+ launcher.\n' >&2
+                    fi
+                else
+                    printf 'Warning: Vite+ launcher was not found.\n' >&2
                 fi
             )
         fi
