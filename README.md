@@ -38,6 +38,15 @@ bash install.sh
 
 The official Laravel CLI and the Linux ARM64 Node.js runtime require glibc. Termux itself uses Android's Bionic libc. This project keeps those runtimes separate and uses the Termux-provided glibc compatibility environment; it must not replace or symlink system libraries inside `$PREFIX/glibc/lib`.
 
+## Coexistence with core-termux
+
+This installer is designed to run alongside [core-termux](https://github.com/DevCoreXOfficial/core-termux) without modifying any of its files:
+
+- All installer-owned state lives under `~/.laravel/` (private glibc Node in `~/.laravel/node-glibc/`, wrapper and precheck script in `~/.laravel/bin/` and `~/.laravel/lib/`).
+- Runtime detection prefers this installer's private glibc Node, then core-termux's runtime at `~/.local/share/core-termux-data/node-glibc/bin/node`, then the shared `$PREFIX/bin/node-glibc` wrapper. Existing runtimes are only executed to verify they report `process.platform === "linux"`; they are never patched, replaced, or downloaded over.
+- `$PREFIX/bin/node-glibc` is created only when absent or already managed by this installer (detected by the embedded private-runtime path). A foreign wrapper — for example core-termux's — is left exactly as-is.
+- After `laravel new --rust`, the wrapper runs the bundled `lib/precheck-native.js` (installed to `~/.laravel/lib/precheck-native.js`) under the selected glibc Node. It installs any missing `linux-arm64-gnu` native bindings (Vite+, Lightning CSS, Tailwind CSS Oxide, unrs resolver) matching the versions of the android-arm64 variants already present. The script is standalone and does not depend on core-termux.
+
 ## Validation policy
 
 Installation success does not by itself prove that every generated application's frontend works. In particular, `npm run build`, Vite+ native bindings, and the complete development workflow are only marked supported after physical-device testing.

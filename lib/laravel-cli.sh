@@ -8,7 +8,12 @@ TARGET_TRIPLE="aarch64-unknown-linux-gnu"
 
 LARAVEL_HOME="$HOME/.laravel"
 BIN_DIR="$LARAVEL_HOME/bin"
+LIB_DIR="$LARAVEL_HOME/lib"
 NODE_GLIBC_DIR="$LARAVEL_HOME/node-glibc"
+# core-termux installs its glibc Node here; reused read-only when present.
+CORE_NODE_GLIBC_BIN="$HOME/.local/share/core-termux-data/node-glibc/bin/node"
+# Selected glibc Node binary (set by install_or_update_node_glibc).
+NODE_GLIBC_BIN=""
 
 fail() {
     printf '\n✘ Error: %s\n' "$*" >&2
@@ -40,6 +45,35 @@ verify_glibc_runtime() {
     local glibc_lib="$PREFIX/glibc/lib"
     [ -f "$glibc_lib/ld-linux-aarch64.so.1" ] || fail "Dynamic linker $glibc_lib/ld-linux-aarch64.so.1 not found."
     [ -f "$glibc_lib/libc.so.6" ] || fail "Runtime library $glibc_lib/libc.so.6 not found."
+}
+
+# A candidate is usable when it runs and reports platform "linux" (glibc Node).
+node_glibc_is_valid() {
+    local candidate="$1"
+    [ -x "$candidate" ] || return 1
+    [ "$(env -u LD_PRELOAD -u LD_LIBRARY_PATH "$candidate" -p 'process.platform' 2>/dev/null)" = "linux" ]
+}
+
+# Print the first usable glibc Node, preferring this installer's private
+# runtime, then core-termux's, then the shared $PREFIX/bin/node-glibc wrapper.
+# Existing runtimes are only ever executed, never modified.
+resolve_node_glibc_bin() {
+    local candidate
+    for candidate in "$NODE_GLIBC_DIR/bin/node" "$CORE_NODE_GLIBC_BIN" "$PREFIX/bin/node-glibc"; do
+        if node_glibc_is_valid "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when $PREFIX/bin/node-glibc is absent or already managed by this
+# installer. A foreign wrapper (e.g. core-termux's) is left untouched.
+node_glibc_wrapper_owned() {
+    local wrapper_path="$PREFIX/bin/node-glibc"
+    [ -e "$wrapper_path" ] || return 0
+    grep -q "$NODE_GLIBC_DIR" "$wrapper_path" 2>/dev/null
 }
 
 verify_node_checksum() {
@@ -132,11 +166,23 @@ install_or_update_node_glibc() {
 
     verify_glibc_runtime
 
-    if [ "$force" != "1" ] && [ -x "$wrapper_path" ]; then
-        local current_node
-        current_node="$("$wrapper_path" -v 2>/dev/null || true)"
-        if [ "$current_node" = "$node_ver" ]; then
-            info "node-glibc (${node_ver}) is already installed and up to date."
+    # Reuse an existing valid glibc Node without modifying it. Our private
+    # runtime is updated only when outdated; a foreign runtime (e.g.
+    # core-termux's) is adopted as-is and nothing is downloaded or replaced.
+    local selected_node=""
+    selected_node="$(resolve_node_glibc_bin || true)"
+    if [ "$force" != "1" ] && [ -n "$selected_node" ]; then
+        if [ "$selected_node" = "$NODE_GLIBC_DIR/bin/node" ]; then
+            local current_node
+            current_node="$(env -u LD_PRELOAD -u LD_LIBRARY_PATH "$selected_node" -v 2>/dev/null || true)"
+            if [ "$current_node" = "$node_ver" ]; then
+                NODE_GLIBC_BIN="$selected_node"
+                info "node-glibc (${node_ver}) is already installed and up to date."
+                return 0
+            fi
+        else
+            NODE_GLIBC_BIN="$selected_node"
+            info "Using existing glibc Node.js runtime (leaving it untouched): $selected_node"
             return 0
         fi
     fi
@@ -183,6 +229,7 @@ install_or_update_node_glibc() {
     cat << EOF > "$wrapper_tmp"
 #!${PREFIX}/bin/sh
 unset LD_PRELOAD
+unset LD_LIBRARY_PATH
 exec "${NODE_GLIBC_DIR}/bin/node" "\$@"
 EOF
     chmod +x "$wrapper_tmp"
@@ -204,29 +251,39 @@ EOF
         fail "Could not install the new Node.js runtime."
     fi
 
-    if ! mv "$wrapper_tmp" "$wrapper_path"; then
-        rm -rf "$NODE_GLIBC_DIR"
-        if [ "$had_previous" -eq 1 ]; then
-            mv "$backup_dir" "$NODE_GLIBC_DIR" ||
-                fail "Wrapper installation failed and runtime restoration also failed. Backup: $backup_dir"
+    # Only install/replace the shared wrapper when it is absent or already
+    # ours. A foreign wrapper (e.g. core-termux's) is kept exactly as-is;
+    # the selected private runtime is used directly instead.
+    local validate_bin="$NODE_GLIBC_DIR/bin/node"
+    if node_glibc_wrapper_owned; then
+        if ! mv "$wrapper_tmp" "$wrapper_path"; then
+            rm -rf "$NODE_GLIBC_DIR"
+            if [ "$had_previous" -eq 1 ]; then
+                mv "$backup_dir" "$NODE_GLIBC_DIR" ||
+                    fail "Wrapper installation failed and runtime restoration also failed. Backup: $backup_dir"
+            fi
+            fail "Could not install the Node.js wrapper."
         fi
-        fail "Could not install the Node.js wrapper."
+        validate_bin="$wrapper_path"
+    else
+        printf '    Keeping existing %s (not managed by this installer).\n' "$wrapper_path"
     fi
 
-    if ! "$wrapper_path" -v >/dev/null 2>&1; then
+    if ! env -u LD_PRELOAD -u LD_LIBRARY_PATH "$validate_bin" -v >/dev/null 2>&1; then
         rm -rf "$NODE_GLIBC_DIR"
         if [ "$had_previous" -eq 1 ]; then
             mv "$backup_dir" "$NODE_GLIBC_DIR" ||
-                fail "Wrapper validation failed and runtime restoration also failed. Backup: $backup_dir"
+                fail "Runtime validation failed and runtime restoration also failed. Backup: $backup_dir"
         fi
-        fail "Installed Node.js wrapper failed validation."
+        fail "Installed Node.js runtime failed validation."
     fi
 
     if [ "$had_previous" -eq 1 ]; then
         rm -rf "$backup_dir"
     fi
 
-    printf '✔ Installed node-glibc (%s)\n' "$("$wrapper_path" -v)"
+    NODE_GLIBC_BIN="$NODE_GLIBC_DIR/bin/node"
+    printf '✔ Installed node-glibc (%s)\n' "$(env -u LD_PRELOAD -u LD_LIBRARY_PATH "$NODE_GLIBC_BIN" -v)"
 }
 
 resolve_latest_cli_version() {
@@ -255,11 +312,18 @@ resolve_latest_cli_version() {
 
 write_laravel_wrapper() {
     local wrapper_path="$PREFIX/bin/laravel"
-    mkdir -p "$BIN_DIR" "$PREFIX/bin"
+    mkdir -p "$BIN_DIR" "$LIB_DIR" "$PREFIX/bin"
+
+    # Ship the binding precheck with the installed wrapper so it keeps
+    # working after the installer checkout is removed.
+    if [ -n "${SCRIPT_DIR:-}" ] && [ -f "$SCRIPT_DIR/lib/precheck-native.js" ]; then
+        cp "$SCRIPT_DIR/lib/precheck-native.js" "$LIB_DIR/precheck-native.js"
+    fi
 
     cat << EOF > "$BIN_DIR/laravel"
 #!${PREFIX}/bin/sh
 unset LD_PRELOAD
+unset LD_LIBRARY_PATH
 export LARAVEL_CLI_DISABLE_UPDATE=1
 
 "\$HOME/.laravel/bin/laravel.bin" "\$@"
@@ -301,38 +365,38 @@ if [ "\$EXIT_CODE" -eq 0 ] && [ "\${1:-}" = "new" ]; then
             done
         fi
 
-        if [ -d "\$APP_DIR/node_modules/vite-plus" ] && [ -x "\${PREFIX}/bin/node-glibc" ]; then
-            printf '==> Configuring Vite+ Linux ARM64 native bindings in %s...\n' "\$APP_DIR"
-            (
-                cd "\$APP_DIR" || exit 0
-                BINDING_PKGS=""
-                for pkg in vite-plus lightningcss @tailwindcss/oxide; do
-                    if [ -f "node_modules/\${pkg}/package.json" ]; then
-                        VER="\$(node -p "require('./node_modules/\${pkg}/package.json').version" 2>/dev/null || true)"
-                        if [ -n "\$VER" ]; then
-                            case "\$pkg" in
-                                vite-plus) BINDING_PKGS="\$BINDING_PKGS @voidzero-dev/vite-plus-linux-arm64-gnu@\${VER}" ;;
-                                lightningcss) BINDING_PKGS="\$BINDING_PKGS lightningcss-linux-arm64-gnu@\${VER}" ;;
-                                @tailwindcss/oxide) BINDING_PKGS="\$BINDING_PKGS @tailwindcss/oxide-linux-arm64-gnu@\${VER}" ;;
-                            esac
-                        fi
+        if [ -d "\$APP_DIR/node_modules/vite-plus" ]; then
+            # Pick a usable glibc Node without modifying any existing
+            # runtime: ours first, then core-termux's, then the shared
+            # wrapper. The chosen binary is used directly for vp.
+            NODE_GLIBC_BIN=""
+            for candidate in \
+                "\$HOME/.laravel/node-glibc/bin/node" \
+                "\$HOME/.local/share/core-termux-data/node-glibc/bin/node" \
+                "\${PREFIX}/bin/node-glibc"; do
+                if [ -x "\$candidate" ] && [ "\$(env -u LD_PRELOAD -u LD_LIBRARY_PATH "\$candidate" -p 'process.platform' 2>/dev/null)" = "linux" ]; then
+                    NODE_GLIBC_BIN="\$candidate"
+                    break
+                fi
+            done
+
+            if [ -n "\$NODE_GLIBC_BIN" ]; then
+                printf '==> Configuring Vite+ Linux ARM64 native bindings in %s...\n' "\$APP_DIR"
+                (
+                    cd "\$APP_DIR" || exit 0
+                    if [ -f "\$HOME/.laravel/lib/precheck-native.js" ]; then
+                        env -u LD_PRELOAD -u LD_LIBRARY_PATH "\$NODE_GLIBC_BIN" "\$HOME/.laravel/lib/precheck-native.js" || true
                     fi
-                done
-
-                if [ -n "\$BINDING_PKGS" ]; then
-                    # shellcheck disable=SC2086
-                    npm install --no-save --force \$BINDING_PKGS >/dev/null 2>&1 || true
                     find node_modules -name "*.linux-arm64-gnu.node" -exec patchelf --set-rpath "\${PREFIX}/glibc/lib" {} + 2>/dev/null || true
-                fi
-
-                if [ -f "node_modules/vite-plus/binding/index.cjs" ]; then
-                    sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs
-                fi
-                if [ -f "node_modules/vite-plus/bin/vp" ]; then
-                    sed -i "1s|.*|#!\${PREFIX}/bin/node-glibc|" node_modules/vite-plus/bin/vp
-                    chmod +x node_modules/vite-plus/bin/vp
-                fi
-            )
+                    if [ -f "node_modules/vite-plus/binding/index.cjs" ]; then
+                        sed -i 's/android-arm64/linux-arm64-gnu/g' node_modules/vite-plus/binding/index.cjs
+                    fi
+                    if [ -f "node_modules/vite-plus/bin/vp" ]; then
+                        sed -i "1s|.*|#!\${NODE_GLIBC_BIN}|" node_modules/vite-plus/bin/vp
+                        chmod +x node_modules/vite-plus/bin/vp
+                    fi
+                )
+            fi
         fi
     fi
 fi
